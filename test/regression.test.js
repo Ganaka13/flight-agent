@@ -1,9 +1,12 @@
 // 2026-12 排查出的问题的回归测试。日期一律相对「今天」推算，不写死。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { Store } from '../src/store.js';
 import { createBot } from '../src/bot.js';
 import { DEFAULT_PROFILE, config as appConfig } from '../src/config.js';
@@ -407,4 +410,37 @@ test('AI 结果校验：说了天数/月数才采信，日期不算天数', () =
   assert.equal(days('1月10日出发', 29), undefined);
   assert.equal(days('行程1月10日开始', 29), undefined);
   assert.equal(days('下个月出发', 30), undefined);
+});
+
+// ---------------- 9. 失败提醒与 demo ----------------
+
+test('推送失败：同一天反复重试只提醒一次，恢复后照常推送', async () => {
+  let down = true;
+  const provider = spyProvider((p, { departDate }) => {
+    if (down) throw new Error('quota');
+    return [offer(p.origin, p.destination, departDate)];
+  });
+  const { store, sent, bot } = setup({ provider });
+  store.subscribe('10');
+  store.setProfile('10', { windowStart: day(30), windowEnd: day(30), final: '' });
+
+  for (let i = 0; i < 2; i++) assert.equal(await bot.broadcast(), 0, '返回 0，调度器才会继续重试');
+  assert.equal(sent.filter((x) => /今日推送失败/.test(x.text)).length, 1);
+
+  store.setChatFlag('10', 'failNotified', day(-1)); // 换一天
+  await bot.broadcast();
+  assert.equal(sent.filter((x) => /今日推送失败/.test(x.text)).length, 2, '第二天还失败要再提醒');
+
+  down = false;
+  assert.equal(await bot.broadcast(), 1);
+  assert.match(sent.at(-1).text, /合计/);
+});
+
+test('demo：不受白名单影响，也不碰真实数据源', async () => {
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const env = { ...process.env, ALLOWED_CHAT_IDS: '999', TELEGRAM_CHAT_ID: '999', FLIGHT_PROVIDER: 'serpapi', SERPAPI_KEY: 'fake', SERPAPI_BASE: 'http://127.0.0.1:1' };
+  const { stdout } = await promisify(execFile)(process.execPath, ['src/cli.js', 'demo'], { cwd: root, env, timeout: 30_000 });
+  assert.ok(!/只对指定用户开放|已经过去|失败/.test(stdout));
+  assert.ok((stdout.match(/合计 €/g) || []).length >= 3, '三次查询都该有报价');
+  assert.match(stdout, /数据源 mock/);
 });

@@ -966,7 +966,10 @@ export function createBot({ telegram, store, provider, log = console.error, conf
         } catch (err) {
           log(`broadcast digest failed: ${err.message}`);
           for (const chatId of group.chats) {
-            await telegram.send(chatId, `❌ 今日推送失败：${esc(err.message)}`).catch(() => {});
+            // 全员失败时调度器每 10 分钟重试一轮，同一天只提醒一次，免得刷屏
+            if (store.data.chats[chatId]?.failNotified === today) continue;
+            const r = await telegram.send(chatId, `❌ 今日推送失败：${esc(err.message)}`).catch(() => null);
+            if (r?.ok) store.setChatFlag(chatId, 'failNotified', today);
           }
           continue;
         }

@@ -4,6 +4,7 @@
 //   node src/cli.js search --from 2027-01-15 --to 2027-02-10 --days 8 --budget 650
 import { config, DEFAULT_PROFILE } from './config.js';
 import { createProvider } from './providers/index.js';
+import { createMockProvider } from './providers/mock.js';
 import { buildDigest, quoteKey } from './search.js';
 import { formatDigest } from './format.js';
 import { addDays, isDateStr, localNow } from './util.js';
@@ -28,7 +29,8 @@ function parseFlags(argv) {
 async function main() {
   const [cmd = 'digest', ...rest] = process.argv.slice(2);
   const flags = parseFlags(rest);
-  const provider = createProvider(config, { log: (m) => console.error(m) });
+  // demo 固定用假数据：不需要 key，也不会消耗真实配额
+  const provider = cmd === 'demo' ? createMockProvider() : createProvider(config, { log: (m) => console.error(m) });
 
   const profile = {
     ...DEFAULT_PROFILE,
@@ -67,8 +69,20 @@ async function main() {
         return { ok: true };
       },
     };
-    const bot = createBot({ telegram, store, provider, log: () => {} });
-    const script = ['/start', '/status', '/digest', '1月20日出发，待10天，预算750'];
+    // 和 .env 隔离：否则演示用的 chat 会被你自己的白名单拦住，也可能真的去调 AI
+    const bot = createBot({
+      telegram,
+      store,
+      provider,
+      log: () => {},
+      llm: { enabled: false },
+      config: { ...config, allowedChatIds: [], adminChatId: '' },
+    });
+    // 日期相对今天推算，默认窗口过期后演示照样能跑
+    const from = addDays(localNow(config.tz).date, 14);
+    store.setProfile('1001', { windowStart: from, windowEnd: addDays(from, 20) });
+    const ask = addDays(from, 7);
+    const script = ['/start', '/status', '/digest', `${+ask.slice(5, 7)}月${+ask.slice(8, 10)}日出发，待10天，预算750`];
     for (const text of script) {
       console.log(`\n\n🧑 ${text}`);
       await bot.handle({ message: { text, chat: { id: 1001 }, from: { username: 'demo', first_name: 'D' } } });
