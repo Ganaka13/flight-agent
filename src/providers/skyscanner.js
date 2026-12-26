@@ -114,7 +114,10 @@ function parseCalendar(json, currency) {
   return [...out.values()];
 }
 
-export function createSkyScrapperProvider(cfg, { debug = false, log = () => {}, cacheFile = null } = {}) {
+export function createSkyScrapperProvider(
+  cfg,
+  { debug = false, log = () => {}, cacheFile = null, onRequest = () => {} } = {},
+) {
   const base = (cfg.base || 'https://sky-scrapper.p.rapidapi.com').replace(/\/$/, '');
   const host = cfg.host || 'sky-scrapper.p.rapidapi.com';
 
@@ -149,6 +152,7 @@ export function createSkyScrapperProvider(cfg, { debug = false, log = () => {}, 
         Accept: 'application/json',
       },
     });
+    onRequest(res.status);
     const text = await res.text();
     if (debug) log(`[skyscanner] ${res.status} ${url.pathname}${url.search} -> ${text.slice(0, 1200)}`);
     if (!res.ok) throw new Error(`SkyScrapper ${res.status}: ${text.slice(0, 300)}`);
@@ -227,34 +231,30 @@ export function createSkyScrapperProvider(cfg, { debug = false, log = () => {}, 
   return {
     name: 'skyscanner',
 
+    // 失败时照常抛错：降级链据此判断要不要暂停这个源，上层会自动改为逐日采样
     async findCheapestDates(profile) {
-      try {
-        const [o, d] = await Promise.all([resolvePlace(profile.origin), resolvePlace(profile.destination)]);
-        // 一次请求就给整年每日价格（参数必须是 fromDate/toDate，返回 data.flights.days[]）
-        const json = await api('/api/v1/flights/getPriceCalendar', {
-          originSkyId: o.skyId,
-          destinationSkyId: d.skyId,
-          fromDate: profile.windowStart,
-          toDate: profile.windowEnd,
-          currency: profile.currency,
-          market: 'de-DE',
-          countryCode: 'DE',
-        });
-        const currency = json?.data?.currency || profile.currency;
-        const days = json?.data?.flights?.days || [];
-        const fromDays = days
-          .filter((x) => x?.day && Number.isFinite(Number(x.price)))
-          .map((x) => ({
-            departDate: x.day,
-            price: Number(x.price),
-            currency,
-          }));
-        const all = fromDays.length ? fromDays : parseCalendar(json, currency);
-        return all.filter((x) => x.departDate >= profile.windowStart && x.departDate <= profile.windowEnd);
-      } catch (err) {
-        log(`价格日历不可用（${err.message}），将逐日采样`);
-        return [];
-      }
+      const [o, d] = await Promise.all([resolvePlace(profile.origin), resolvePlace(profile.destination)]);
+      // 一次请求就给整年每日价格（参数必须是 fromDate/toDate，返回 data.flights.days[]）
+      const json = await api('/api/v1/flights/getPriceCalendar', {
+        originSkyId: o.skyId,
+        destinationSkyId: d.skyId,
+        fromDate: profile.windowStart,
+        toDate: profile.windowEnd,
+        currency: profile.currency,
+        market: 'de-DE',
+        countryCode: 'DE',
+      });
+      const currency = json?.data?.currency || profile.currency;
+      const days = json?.data?.flights?.days || [];
+      const fromDays = days
+        .filter((x) => x?.day && Number.isFinite(Number(x.price)))
+        .map((x) => ({
+          departDate: x.day,
+          price: Number(x.price),
+          currency,
+        }));
+      const all = fromDays.length ? fromDays : parseCalendar(json, currency);
+      return all.filter((x) => x.departDate >= profile.windowStart && x.departDate <= profile.windowEnd);
     },
 
     async searchRoundTrips(profile, { departDate, returnDate }) {

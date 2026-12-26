@@ -30,6 +30,11 @@ function hasReturnWindow(profile) {
   return Boolean(profile.returnStart && profile.returnEnd);
 }
 
+/** 出发窗口是否已经整段过去（今天之前就结束了） */
+export function isWindowExpired(profile, today = localNow(profile.tzName || 'Europe/Berlin').date) {
+  return Boolean(profile.windowEnd) && profile.windowEnd < today;
+}
+
 /** 出发日 + 停留天数 得到的返回日，再夹进 [returnStart, returnEnd] */
 function resolveReturnDate(profile, departDate) {
   if (profile.oneWay) return null; // 单程
@@ -130,6 +135,23 @@ async function combine(offer, pool, profile, needConnection = true) {
   return bare;
 }
 
+/** 窗口内符合星期偏好的日期；没设偏好返回空数组（最多看一年，防止超长窗口） */
+function preferredDates(profile) {
+  const pref = profile.departWeekdays || [];
+  if (!pref.length) return [];
+  const yearOut = addDays(profile.windowStart, 366);
+  const end = profile.windowEnd < yearOut ? profile.windowEnd : yearOut;
+  return eachDate(profile.windowStart, end).filter((d) => pref.includes(weekdayNum(d)));
+}
+
+/** 从列表里均匀挑 n 个；seed（几号）每天不同，几天下来能轮换覆盖到不同日期 */
+function spreadPick(list, n, seed) {
+  if (list.length <= n) return list;
+  const turns = Math.ceil(list.length / n);
+  const offset = seed % turns;
+  return Array.from({ length: n }, (_, i) => list[Math.floor(((i * turns + offset) * list.length) / (n * turns))]);
+}
+
 async function sampleCandidates(roundTrips, profile, { log }) {
   const out = [];
   // 窗口很短时（例如「月底」只有 7 天），把采样间隔压小，否则可能只查一天
@@ -139,8 +161,12 @@ async function sampleCandidates(roundTrips, profile, { log }) {
   // 按「今天是几号」轮换采样相位：一周下来能把不同星期几都覆盖一遍，
   // 否则每次日报都只查同一个星期几（比如全是周二）
   const today = localNow(profile.tzName || 'Europe/Berlin').date;
-  const phase = Number(today.slice(8, 10)) % step;
-  const dates = eachDate(addDays(profile.windowStart, phase), profile.windowEnd, step);
+  const dayOfMonth = Number(today.slice(8, 10));
+  let dates = eachDate(addDays(profile.windowStart, dayOfMonth % step), profile.windowEnd, step);
+  // 有星期偏好就只在符合的日期里采样（查询次数不变）。间隔 7 天的等距采样永远落在同一个星期几，
+  // 事后再过滤的话，偏好的那几天根本没被查过
+  const preferred = preferredDates(profile);
+  if (preferred.length) dates = spreadPick(preferred, dates.length, dayOfMonth);
   // 并发 3 个日期，别把 21 天串行查完
   const queue = [...dates];
   const worker = async () => {
@@ -168,7 +194,12 @@ export async function buildDigest(provider, profile, { log = () => {}, now } = {
   const startedAt = Date.now();
   const nowLocal = now || localNow(profile.tzName || 'Europe/Berlin');
   const today = nowLocal.date;
-  // 窗口已过期时自动向前纠正，避免拿过去的日期去查（供应商会报错或返回空）
+  if (isWindowExpired(profile, today)) {
+    const err = new Error(`出发窗口 ${profile.windowStart} ~ ${profile.windowEnd} 已经过去，请先改日期`);
+    err.code = 'WINDOW_EXPIRED';
+    throw err;
+  }
+  // 窗口起点已过期时自动向前纠正，避免拿过去的日期去查（供应商会报错或返回空）
   const windowStart = profile.windowStart < today ? today : profile.windowStart;
   if (profile.oneWay) notes.push('单程（不需要回程）');
   else if (hasReturnWindow(profile)) {
@@ -213,14 +244,32 @@ export async function buildDigest(provider, profile, { log = () => {}, now } = {
   // 星期偏好（例如「周三到周五出发」）：只保留符合条件的日期
   const prefDays = activeProfile.departWeekdays || [];
   if (prefDays.length) {
-    const keep = candidates.filter((c) => prefDays.includes(weekdayNum(c.departDate)));
+    const label = weekdayLabel(prefDays);
+    const matches = (c) => prefDays.includes(weekdayNum(c.departDate));
+    const available = preferredDates(activeProfile).length > 0; // 窗口里到底有没有这些星期几
+    if (available && source === 'range' && candidates.length && !candidates.some(matches)) {
+      // 价格日历只缓存了别的日子：专门去查一次偏好的日期
+      const sampled = await sampleCandidates(roundTrips, activeProfile, { log });
+      if (sampled.length) {
+        source = 'sampling';
+        candidates = sampled.sort((a, b) => a.price - b.price);
+      }
+    } else if (available && source === 'sampling' && !candidates.length) {
+      // 偏好的日期全都没票：退回普通采样，总比空手而归强
+      candidates = (await sampleCandidates(roundTrips, { ...activeProfile, departWeekdays: [] }, { log })).sort(
+        (a, b) => a.price - b.price,
+      );
+    }
+    const keep = candidates.filter(matches);
     if (keep.length) {
       if (keep.length < candidates.length) {
-        notes.push(`按出发星期偏好「${weekdayLabel(prefDays)}」过滤掉 ${candidates.length - keep.length} 个日期`);
+        notes.push(`按出发星期偏好「${label}」过滤掉 ${candidates.length - keep.length} 个日期`);
       }
       candidates = keep;
-    } else {
-      notes.push(`窗口内没有「${weekdayLabel(prefDays)}」的日期，已忽略该偏好`);
+    } else if (!available) {
+      notes.push(`窗口内没有「${label}」的日期，已忽略该偏好`);
+    } else if (candidates.length) {
+      notes.push(`抽查的「${label}」没有查到航班，下面是其他日期`);
     }
   }
 
@@ -341,20 +390,9 @@ export async function buildDigest(provider, profile, { log = () => {}, now } = {
   }
   itineraries = [...bestByKey.values()];
 
-  // 排序方式：time=直飞优先、时长次之、价格最后
-  const sortBy = activeProfile.sortBy || 'score';
-  const dur = (x) => x.longHaul.outbound.durationMinutes ?? 9999;
-  const stops = (x) => x.longHaul.outbound.stops ?? 0;
-  itineraries.sort((a, b) => {
-    if (sortBy === 'time') {
-      return stops(a) - stops(b) || dur(a) - dur(b) || a.totalPrice - b.totalPrice;
-    }
-    if (sortBy === 'price') {
-      return a.totalPrice - b.totalPrice || stops(a) - stops(b);
-    }
-    return a.score - b.score || a.totalPrice - b.totalPrice;
-  });
-  itineraries = itineraries.slice(0, activeProfile.topN);
+  itineraries = sortItineraries(itineraries, activeProfile.sortBy).slice(0, activeProfile.topN);
+  // 记住这条是从哪个出发地查出来的：多出发地合并后，链接要指向各自的出发地
+  for (const x of itineraries) x.origin = activeProfile.origin;
 
   const local = nowLocal;
 
@@ -369,6 +407,21 @@ export async function buildDigest(provider, profile, { log = () => {}, now } = {
     notes,
     elapsedMs: Date.now() - startedAt,
   };
+}
+
+/** 按用户选的方式排序（返回新数组）：time=直飞优先、时长次之、价格最后；price=最便宜；score=综合 */
+export function sortItineraries(list, sortBy = 'score') {
+  const dur = (x) => x.longHaul.outbound.durationMinutes ?? 9999;
+  const stops = (x) => x.longHaul.outbound.stops ?? 0;
+  return [...list].sort((a, b) => {
+    if (sortBy === 'time') {
+      return stops(a) - stops(b) || dur(a) - dur(b) || a.totalPrice - b.totalPrice;
+    }
+    if (sortBy === 'price') {
+      return a.totalPrice - b.totalPrice || stops(a) - stops(b);
+    }
+    return a.score - b.score || a.totalPrice - b.totalPrice;
+  });
 }
 
 export function quoteKey(itinerary) {

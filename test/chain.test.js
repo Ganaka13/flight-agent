@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createChainProvider, withMetrics } from '../src/providers/chain.js';
+import { createChainProvider } from '../src/providers/chain.js';
+import { createRequestCounter } from '../src/providers/index.js';
 import { createMockProvider } from '../src/providers/mock.js';
 import { Store } from '../src/store.js';
 import { DEFAULT_PROFILE } from '../src/config.js';
@@ -50,24 +51,14 @@ test('链：日历接口失败则返回 []，交给上层采样', async () => {
   assert.ok(Array.isArray(dates));
 });
 
-test('计数：每次调用都记到今天，并按月累计', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fa-metrics-'));
-  const store = new Store(dir);
-  const wrapped = withMetrics(createMockProvider(), { store });
-  await wrapped.searchRoundTrips(profile, { departDate: '2027-01-06', returnDate: '2027-02-04' });
-  await wrapped.searchConnections(profile, { date: '2027-01-07' });
-  assert.equal(store.todayApiCalls().mock, 2);
-  assert.equal(store.monthApiCalls().mock, 2);
-  // 失败也要计数（否则查不到配额消耗的原因）
-  const bad = withMetrics(
-    {
-      name: 'sky',
-      async searchRoundTrips() {
-        throw new Error('429');
-      },
-    },
-    { store },
-  );
-  await assert.rejects(() => bad.searchRoundTrips(profile, {}));
-  assert.equal(store.todayApiCalls().sky, 1);
+test('计数：按数据源记到今天和本月，被拒的请求不算', () => {
+  const store = new Store(fs.mkdtempSync(path.join(os.tmpdir(), 'fa-metrics-')));
+  const sky = createRequestCounter(store, 'sky');
+  sky(200);
+  sky(500);
+  for (const rejected of [401, 403, 429]) sky(rejected);
+  createRequestCounter(store, 'serp')(200);
+  assert.deepEqual(store.todayApiCalls(), { sky: 2, serp: 1 });
+  assert.deepEqual(store.monthApiCalls(), { sky: 2, serp: 1 });
+  createRequestCounter(null, 'sky')(200); // 命令行没有 store，不应报错
 });

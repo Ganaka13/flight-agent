@@ -51,7 +51,7 @@ function googleFlightsUrl(origin, destination, departDate, returnDate) {
   return `https://www.google.com/travel/flights?q=${encodeURIComponent(q)}&hl=en`;
 }
 
-export function createSerpApiProvider(cfg, { debug = false, log = () => {} } = {}) {
+export function createSerpApiProvider(cfg, { debug = false, log = () => {}, onRequest = () => {} } = {}) {
   const base = (cfg.base || 'https://serpapi.com').replace(/\/$/, '');
   // 配额保护：同样的查询在 TTL 内只打一次真实请求（SerpAPI 免费档 250 次/月）
   const cache = new Map();
@@ -69,6 +69,7 @@ export function createSerpApiProvider(cfg, { debug = false, log = () => {} } = {
       if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v));
     }
     const res = await fetch(url, { headers: { Accept: 'application/json' } });
+    onRequest(res.status);
     const text = await res.text();
     if (debug) log(`[serpapi] ${res.status} -> ${text.slice(0, 1200)}`);
     let json;

@@ -11,7 +11,7 @@ function parseDuration(d) {
   return (+(m[1] || 0)) * 1440 + (+(m[2] || 0)) * 60 + (+(m[3] || 0));
 }
 
-export function createAmadeusProvider(cfg, { debug = false } = {}) {
+export function createAmadeusProvider(cfg, { debug = false, onRequest = () => {} } = {}) {
   let cached = { token: null, expiresAt: 0 };
 
   async function accessToken() {
@@ -39,6 +39,7 @@ export function createAmadeusProvider(cfg, { debug = false } = {}) {
       if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v));
     }
     const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+    onRequest(res.status);
     const text = await res.text();
     if (!res.ok) throw new Error(`Amadeus ${res.status} ${path}: ${text.slice(0, 400)}`);
     const json = JSON.parse(text);

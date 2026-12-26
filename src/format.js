@@ -1,4 +1,4 @@
-import { fmtDuration, fmtWait, hhmm, md, toDateStr, weekdayCn } from './util.js';
+import { addDays, fmtDuration, fmtWait, hhmm, md, toDateStr, weekdayCn } from './util.js';
 import { quoteKey } from './search.js';
 import { weekdayLabel } from './parse-dates.js';
 
@@ -107,7 +107,7 @@ export function formatItinerary(it, index, { profile, delta } = {}) {
 
   if (it.note) lines.push(`⚠️ ${esc(it.note)}`);
 
-  const link = skyscannerUrl(profile.origin, profile.destination, it.departDate, it.returnDate);
+  const link = skyscannerUrl(it.origin || profile.origin, profile.destination, it.departDate, it.returnDate);
   lines.push(`🔗 <a href="${link}">Skyscanner 比价</a>`);
   return lines.join('\n');
 }
@@ -142,6 +142,19 @@ export function formatWatch(watches) {
         : `⏳ 关注航班 ${esc(w.flight)}（${esc(w.from)}→${esc(w.to)}）：${w.date} 还没排表`;
     })
     .join('\n');
+}
+
+/** 出发窗口整段过去后的提示（推送暂停，改完日期自动恢复） */
+export function formatExpired(profile, { today, paused = false } = {}) {
+  const from = addDays(today, 14);
+  const lines = [
+    `⏰ 你的出发窗口 ${profile.windowStart} ~ ${profile.windowEnd} 已经过去${paused ? '，每日推送先暂停' : '，没法查询'}。`,
+    `改个日期就会自动恢复，例如：\n/range ${from} ${addDays(from, 20)}\n或直接说「${+from.slice(5, 7)}月${+from.slice(8, 10)}日出发」`,
+  ];
+  if (!profile.oneWay && profile.returnStart) {
+    lines.push(`返回窗口目前是 ${profile.returnStart} ~ ${profile.returnEnd}，记得用 /return 一起改（/return off 取消）。`);
+  }
+  return lines.join('\n');
 }
 
 export function formatDigest(digest, { tz = 'Europe/Berlin', deltas = {} } = {}) {
@@ -180,7 +193,8 @@ export function formatDigest(digest, { tz = 'Europe/Berlin', deltas = {} } = {})
   return [head.join('\n'), ...body, foot.join('\n')].join('\n\n');
 }
 
-const MONTHLY_LIMIT = { serpapi: 250, skyscanner: 10600 };
+// 只列固定额度的源；skyscanner 的上限取决于 RapidAPI 档位（20 / 10600 / …），不写死
+const MONTHLY_LIMIT = { serpapi: 250 };
 
 export function formatStatus(profile, { subscribed, tz, digest, quota = null, providerName = '' }) {
   return [
@@ -211,7 +225,7 @@ export function formatStatus(profile, { subscribed, tz, digest, quota = null, pr
 export const HELP = [
   '🤖 <b>航班助手指令</b>',
   '/digest — 立即跑一次，列出 Top N 方案',
-  '/ai <一句话> — 强制用 AI 解析（也可回复某条消息发 /ai）',
+  '/ai &lt;一句话&gt; — 强制用 AI 解析（也可回复某条消息发 /ai）',
   '/deals — 看最近的特价情报（/deals off 关闭）',
   '/status — 查看当前设置',
   '/range 2027-01-10 2027-02-25 — 改日期窗口',

@@ -131,7 +131,7 @@ export function extractRoute(text) {
         if (/[a-z0-9]/i.test(before) || /[a-z0-9]/i.test(after)) continue;
       }
       const prefix = src.slice(Math.max(0, at - 3), at);
-      const suffix = src.slice(at + al.length, at + al.length + 4);
+      const suffix = src.slice(at + al.length, at + al.length + 10);
       hits.push({ code, at, prefix, suffix });
     }
   }
@@ -141,7 +141,7 @@ export function extractRoute(text) {
   for (const h of hits) if (!uniq.some((u) => u.code === h.code)) uniq.push(h);
   if (!uniq.length) return null;
 
-  const isOrigin = (h) => /从|由|自/.test(h.prefix) || /^s*(出发|起飞|走|出发地|depart)/i.test(h.suffix);
+  const isOrigin = (h) => /从|由|自/.test(h.prefix) || /^\s*(出发|起飞|走|出发地|depart)/i.test(h.suffix);
   const originHit = uniq.find(isOrigin);
   const origin = originHit?.code || (uniq.length > 1 ? uniq[0].code : null);
   const rest = uniq.filter((h) => h.code !== origin);

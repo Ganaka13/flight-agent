@@ -6,6 +6,9 @@ const HISTORY_LIMIT = 40;
 
 const empty = () => ({ chats: {}, profiles: {}, history: {}, meta: {} });
 
+/** 旧版把整条降级链记成一个名字（a+b+c）且混入缓存命中，数字不可信，不再展示 */
+const perSourceOnly = (calls) => Object.fromEntries(Object.entries(calls || {}).filter(([name]) => !name.includes('+')));
+
 export class Store {
   constructor(dir) {
     this.dir = dir;
@@ -124,16 +127,16 @@ export class Store {
     const calls = (this.data.meta.apiCalls ||= {});
     calls[today] ||= {};
     calls[today][providerName] = (calls[today][providerName] || 0) + 1;
-    // 只保留最近 7 天
+    // 至少留够一整个月，否则「本月」只统计得到最近几天
     const keys = Object.keys(calls).sort();
-    while (keys.length > 7) delete calls[keys.shift()];
+    while (keys.length > 62) delete calls[keys.shift()];
     this.save();
     return calls[today][providerName];
   }
 
   todayApiCalls() {
     const today = new Date().toISOString().slice(0, 10);
-    return (this.data.meta.apiCalls || {})[today] || {};
+    return perSourceOnly((this.data.meta.apiCalls || {})[today]);
   }
 
   monthApiCalls() {
@@ -141,7 +144,7 @@ export class Store {
     const out = {};
     for (const [date, perProvider] of Object.entries(this.data.meta.apiCalls || {})) {
       if (!date.startsWith(month)) continue;
-      for (const [name, n] of Object.entries(perProvider)) out[name] = (out[name] || 0) + n;
+      for (const [name, n] of Object.entries(perSourceOnly(perProvider))) out[name] = (out[name] || 0) + n;
     }
     return out;
   }

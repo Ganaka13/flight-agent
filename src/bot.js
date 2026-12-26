@@ -1,6 +1,13 @@
-import { buildDigest, buildStopoverPlan, checkWatchedFlights, quoteKey } from './search.js';
+import {
+  buildDigest,
+  buildStopoverPlan,
+  checkWatchedFlights,
+  isWindowExpired,
+  quoteKey,
+  sortItineraries,
+} from './search.js';
 import { DEFAULT_PROFILE, config as appConfig } from './config.js';
-import { HELP, esc, formatDeal, formatDigest, formatStatus, money } from './format.js';
+import { HELP, esc, formatDeal, formatDigest, formatExpired, formatStatus, money } from './format.js';
 import { addDays, isDateStr, localNow } from './util.js';
 import { collectDeals, feedLabel } from './deals.js';
 import { extractPlaces, extractRoute, resolvePlace } from './places.js';
@@ -11,7 +18,6 @@ import { needsLlm, parseWithLlm, ruleConfidence } from './nlu.js';
 
 const YEAR_GUESS = () => new Date().getUTCFullYear();
 
-/** 多出发地：分别查每个出发地，再按 score 合并取前 N */
 async function attachExtras(provider, profile, digest, { log }) {
   // 方案 B：在途停留（例如清迈 3 晚）—— 用方案 A 里最优那条的出发/返回日做锚点
   if (profile.stopover?.city && digest.itineraries?.length) {
@@ -31,6 +37,7 @@ async function attachExtras(provider, profile, digest, { log }) {
   return digest;
 }
 
+/** 多出发地：分别查每个出发地，再按用户选的排序方式合并取前 N */
 async function buildMaybeMultiOrigin(provider, profile, { log }) {
   const origins = (profile.origins || []).map(String).filter(Boolean);
   if (origins.length <= 1) {
@@ -45,10 +52,10 @@ async function buildMaybeMultiOrigin(provider, profile, { log }) {
     .map((r, i) => (r.status === 'rejected' ? `${origins[i]} 查询失败：${r.reason?.message || r.reason}` : null))
     .filter(Boolean);
   if (!ok.length) throw new Error(failed.join('；') || '所有出发地都没有结果');
-  const itineraries = ok
-    .flatMap((d) => d.itineraries)
-    .sort((a, b) => a.score - b.score)
-    .slice(0, profile.topN);
+  const itineraries = sortItineraries(
+    ok.flatMap((d) => d.itineraries),
+    profile.sortBy,
+  ).slice(0, profile.topN);
   const notes = [...new Set([...ok.flatMap((d) => d.notes), ...failed])];
   const digest = { ...ok[0], itineraries, notes, profile: { ...ok[0].profile, origins } };
   await attachExtras(provider, profile, digest, { log });
@@ -63,9 +70,14 @@ export function createBot({ telegram, store, provider, log = console.error, conf
 
   /** 白名单：环境变量里的 + /allow 运行时加的；两者都空 = 公开模式 */
   function allowList() {
-    return [...(config.allowedChatIds || []), ...(store.data.meta.allowedChats || [])].map(String);
+    return [...new Set([...(config.allowedChatIds || []), ...(store.data.meta.allowedChats || [])].map(String))];
   }
+  const isAdmin = (chatId) => Boolean(config.adminChatId) && String(config.adminChatId) === String(chatId);
+  /** /deny 过的人：优先级高于白名单（白名单可能写在 .env 里，运行时删不掉） */
+  const isDenied = (chatId) => (store.data.meta.deniedChats || []).map(String).includes(String(chatId));
   function isAllowed(chatId) {
+    if (isAdmin(chatId)) return true;
+    if (isDenied(chatId)) return false;
     const list = allowList();
     return list.length === 0 || list.includes(String(chatId));
   }
@@ -89,6 +101,12 @@ export function createBot({ telegram, store, provider, log = console.error, conf
   async function runDigest(chatId, { announce = true } = {}) {
     if (running.get(chatId)) {
       await telegram.send(chatId, '⏳ 上一次查询还在跑，稍等几秒…');
+      return null;
+    }
+    const today = localNow(config.tz).date;
+    const current = store.profile(chatId);
+    if (isWindowExpired(current, today)) {
+      await telegram.send(chatId, formatExpired(current, { today })); // 不占查询次数，也不打数据源
       return null;
     }
     const slot = takeDigestSlot(chatId);
@@ -165,7 +183,9 @@ export function createBot({ telegram, store, provider, log = console.error, conf
   }
 
   function setProfile(chatId, patch) {
-    return store.setProfile(chatId, patch);
+    // 换了出发地就退出「多出发地」模式，否则实际查的还是旧的那几个（/origins 会同时给两个字段）
+    const next = patch.origin && patch.origins === undefined ? { ...patch, origins: [] } : patch;
+    return store.setProfile(chatId, next);
   }
 
   async function handle(update) {
@@ -297,7 +317,7 @@ export function createBot({ telegram, store, provider, log = console.error, conf
               await telegram.send(
                 chatId,
                 list.length
-                  ? `关注中的航班：\n${list.map((w) => `· ${w.flight} ${w.from}→${w.to}`).join('\n')}\n用法：/watch VZ3759 BKK HKT · /watch off`
+                  ? `关注中的航班：\n${list.map((w) => `· ${esc(w.flight)} ${w.from}→${w.to}`).join('\n')}\n用法：/watch VZ3759 BKK HKT · /watch off`
                   : '当前没有关注航班。用法：/watch VZ3759 BKK HKT',
               );
               return;
@@ -318,7 +338,7 @@ export function createBot({ telegram, store, provider, log = console.error, conf
           setProfile(chatId, { watchFlights: list });
           await telegram.send(
             chatId,
-            `✅ 已关注航班 ${flight}（${from}→${to}）\n每天查日报时顺便看它上架没有，上架了会 <b>✅ 提示</b>。`,
+            `✅ 已关注航班 ${esc(flight)}（${from}→${to}）\n每天查日报时顺便看它上架没有，上架了会 <b>✅ 提示</b>。`,
           );
           return;
         }
@@ -355,7 +375,7 @@ export function createBot({ telegram, store, provider, log = console.error, conf
           const codes = args.map((a) => resolvePlace(a));
           const bad = args.filter((_, i) => !codes[i]);
           if (bad.length || codes.length < 2) {
-            await telegram.send(chatId, `❌ 用法：/origins 烟台 青岛（至少两个，认不出：${bad.join(', ') || '数量不足'}）`);
+            await telegram.send(chatId, `❌ 用法：/origins 烟台 青岛（至少两个，认不出：${esc(bad.join(', ')) || '数量不足'}）`);
             return;
           }
           const uniq = [...new Set(codes)];
@@ -384,7 +404,9 @@ export function createBot({ telegram, store, provider, log = console.error, conf
           if (!days) {
             // 允许省略「周」：三-五、一,四
             const set = new Set();
-            for (const part of raw.split(/[,，、s]+/).filter(Boolean)) {
+            // 先收紧连接符两侧的空格，免得「三 - 五」被拆成三段
+            const compact = raw.replace(/\s*(-|~|～|–|—|到|至)\s*/g, '$1');
+            for (const part of compact.split(/[,，、\s]+/).filter(Boolean)) {
               const d = parseWeekdays(/周|星期|礼拜/.test(part) ? part : `周${part.replace(/-/g, '-周')}`);
               if (d) d.forEach((x) => set.add(x));
             }
@@ -409,8 +431,10 @@ export function createBot({ telegram, store, provider, log = console.error, conf
           }
           const raw = args.join(' ');
           // 支持 "05:00-08:00" / "5:00 8:00" / "/arrive 6点前"
-          const m = raw.match(/^(d{1,2})[:：]?(d{2})?s*(?:-|~|到|至)s*(d{1,2})[:：]?(d{2})?$/);
-          const parsed = m
+          // 直接写区间时保留先后顺序，22:00-02:00 表示跨零点
+          const m = raw.match(/^(\d{1,2})[:：]?(\d{2})?\s*(?:-|~|到|至)\s*(\d{1,2})[:：]?(\d{2})?$/);
+          const valid = m && +m[1] < 24 && +m[3] < 24 && +(m[2] || 0) < 60 && +(m[4] || 0) < 60;
+          const parsed = valid
             ? {
                 after: `${m[1].padStart(2, '0')}:${m[2] || '00'}`,
                 before: `${m[3].padStart(2, '0')}:${m[4] || '00'}`,
@@ -471,16 +495,18 @@ export function createBot({ telegram, store, provider, log = console.error, conf
           }
           const arg = (args[0] || '').replace(/[^0-9]/g, '');
           if (!arg) {
-            const list = allowList();
+            const mode = allowList();
+            const list = mode.filter((id) => isAllowed(id));
             await telegram.send(
               chatId,
-              list.length
+              mode.length
                 ? `✅ 白名单（${list.length} 人）：\n${list.map((id) => `• <code>${id}</code>`).join('\n')}`
-                : '当前是公开模式（谁都能用）。加人：/allow <chat_id>',
+                : '当前是公开模式（谁都能用）。加人：/allow &lt;chat_id&gt;',
             );
             return;
           }
           store.data.meta.allowedChats = [...new Set([...(store.data.meta.allowedChats || []).map(String), arg])];
+          store.data.meta.deniedChats = (store.data.meta.deniedChats || []).map(String).filter((id) => id !== arg);
           // 之前被拒过的人：直接帮他恢复订阅并清除拒绝标记，否则他得再发一次 /start
           const target = store.data.chats[arg];
           if (target) {
@@ -507,7 +533,11 @@ export function createBot({ telegram, store, provider, log = console.error, conf
           }
           const arg = (args[0] || '').replace(/[^0-9]/g, '');
           if (!arg) {
-            await telegram.send(chatId, '用法：/deny <chat_id>');
+            await telegram.send(chatId, '用法：/deny &lt;chat_id&gt;');
+            return;
+          }
+          if (isAdmin(arg)) {
+            await telegram.send(chatId, '不能移除管理员自己。');
             return;
           }
           store.data.meta.deniedChats = [...new Set([...(store.data.meta.deniedChats || []).map(String), arg])];
@@ -619,7 +649,7 @@ export function createBot({ telegram, store, provider, log = console.error, conf
             return;
           }
           if (codes.length < 2) {
-            await telegram.send(chatId, '用法：/route <出发> <到达> [接续城市]\n例：/route 柏林 北京 烟台 · /route MUC PEK off');
+            await telegram.send(chatId, '用法：/route &lt;出发&gt; &lt;到达&gt; [接续城市]\n例：/route 柏林 北京 烟台 · /route MUC PEK off');
             return;
           }
           const patch = { origin: codes[0], destination: codes[1] };
@@ -762,7 +792,7 @@ export function createBot({ telegram, store, provider, log = console.error, conf
           return;
 
         default:
-          await telegram.send(chatId, `未知指令 /${cmd}\n\n${HELP}`);
+          await telegram.send(chatId, `未知指令 /${esc(cmd)}\n\n${HELP}`);
           return;
       }
     }
@@ -810,8 +840,8 @@ export function createBot({ telegram, store, provider, log = console.error, conf
       patch.arriveBefore = arr.before;
     }
 
-    if (/单程|只去|不回来|单飞|ones*-?s*way/i.test(lower)) patch.oneWay = true;
-    if (/往返|来回|双程|rounds*-?s*trip|回程|返程/i.test(lower)) patch.oneWay = false;
+    if (/单程|只去|不回来|单飞|\bone\s*-?\s*way/i.test(lower)) patch.oneWay = true;
+    if (/往返|来回|双程|\bround\s*-?\s*trip|回程|返程/i.test(lower)) patch.oneWay = false;
     const stay = text.match(/(?:在|去)?(清迈|曼谷|普吉|新加坡|香港)[^，。]{0,6}?(?:待|住|停留|玩)(\d+)\s*(?:晚|天)/);
     if (stay) {
       const code = resolvePlace(stay[1]);
@@ -899,13 +929,35 @@ export function createBot({ telegram, store, provider, log = console.error, conf
         return 0;
       }
       const groups = new Map();
+      const today = localNow(config.tz).date;
+      let expired = 0;
+      let expiredPending = 0; // 提醒没发出去的，留给下一轮重试
       for (const s of subs) {
         const profile = { ...store.profile(s.chatId), tzName: config.tz };
+        // 出发窗口整段过去：同一个窗口只提醒一次，之后跳过，用户改了日期自动恢复
+        if (isWindowExpired(profile, today)) {
+          expired++;
+          if (s.expiredNotified === profile.windowEnd) continue;
+          try {
+            const r = await telegram.send(s.chatId, formatExpired(profile, { today, paused: true }));
+            if (r?.ok) store.setChatFlag(s.chatId, 'expiredNotified', profile.windowEnd);
+            else expiredPending++;
+          } catch (e) {
+            expiredPending++;
+            log(`窗口过期提醒 ${s.chatId} 发送失败: ${e.message}`);
+          }
+          continue;
+        }
         const key = JSON.stringify(profile);
         if (!groups.has(key)) groups.set(key, { profile, chats: [] });
         groups.get(key).chats.push(s.chatId);
       }
-      log(`broadcast(${runLabel}): ${subs.length} 个订阅者 / ${groups.size} 组配置`);
+      log(
+        `broadcast(${runLabel}): ${subs.length} 个订阅者 / ${groups.size} 组配置` +
+          (expired ? `（${expired} 人窗口已过期，跳过）` : ''),
+      );
+      // 全员过期：没有可重试的内容，当作今天已处理，免得调度器每 10 分钟空跑一轮
+      if (!groups.size) return expired - expiredPending;
       let sentCount = 0;
       for (const [key, group] of groups) {
         let digest;

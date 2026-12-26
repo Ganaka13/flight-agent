@@ -43,7 +43,8 @@ export function mentionsPlace(text, code) {
     const al = String(a).toLowerCase();
     if (!al) continue;
     if (/^[a-z0-9]+$/.test(al)) {
-      const re = new RegExp(`(?<![\p{L}\p{N}])${al}(?![\p{L}\p{N}])`, 'u');
+      // 只防拉丁字母粘连（number 里的 ber）；汉字和数字紧挨着是正常写法（从BER到PEK、BER1月5日）
+      const re = new RegExp(`(?<!\\p{Script=Latin})${al}(?!\\p{Script=Latin})`, 'u');
       if (re.test(hay)) return true;
     } else if (hay.includes(al)) return true;
   }
@@ -168,8 +169,9 @@ export function sanitize(json, { today = null, text = '' } = {}) {
   const daysStated =
     !src ||
     /周|星期|礼拜/.test(src) ||
-    /(d+|[一二三四五六七八九十])s*(天|日)/.test(src) ||
-    /(待|呆|玩|停留|住|行程)s*[一二三四五六七八九十d]+s*个?月/.test(src) ||
+    // 「日」只认「5日游」这类说法，「1月5日」是日期不是天数；数字+月同理要带「个」
+    /(\d+|[一二三四五六七八九十])\s*(天|日(?=游|行程|之旅))/.test(src) ||
+    /(待|呆|玩|停留|住|行程)\s*(\d+\s*个|[一二三四五六七八九十]+\s*个?)月/.test(src) ||
     mentionsNumber(src, Math.round(days));
   if (Number.isFinite(days) && days >= 1 && days <= 365 && daysStated) out.tripDays = Math.round(days);
   const price = Number(json.maxPrice);

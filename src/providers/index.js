@@ -1,33 +1,50 @@
 import path from 'node:path';
 import { createAmadeusProvider } from './amadeus.js';
 import { createMockProvider } from './mock.js';
-import { createChainProvider, withMetrics } from './chain.js';
+import { createChainProvider } from './chain.js';
 import { withCache } from './cache.js';
 import { createSkyScrapperProvider } from './skyscanner.js';
 import { createSerpApiProvider } from './serpapi.js';
 import { createTravelpayoutsProvider } from './travelpayouts.js';
 
+/** 被服务商直接拒掉的请求（没授权 / 限流）不扣配额，不计数 */
+const REJECTED_STATUS = new Set([401, 403, 429]);
+
+/**
+ * 配额计数器：由各数据源在每次真实 HTTP 响应后调用，/status 里显示。
+ * 挂在这一层而不是包在缓存外面，这样命中缓存不会被算成消耗，降级链里的各个源也能分开记。
+ */
+export function createRequestCounter(store, name, { log = () => {} } = {}) {
+  return (status) => {
+    if (!store || REJECTED_STATUS.has(status)) return;
+    try {
+      store.bumpApiCall(name);
+    } catch (err) {
+      log(`配额计数写入失败：${err.message}`); // 记账失败不该影响查询
+    }
+  };
+}
+
 export function createProvider(config, { log = console.error, store = null } = {}) {
-  const provider = pickProvider(config, { log });
+  const provider = pickProvider(config, { log, store });
   // 缓存：同一查询在 TTL 内不重复请求（多用户共用一个 bot 时很关键）
-  const cached = withCache(provider, {
+  return withCache(provider, {
     ttlMinutes: Number(process.env.CACHE_TTL_MINUTES) || 60,
     log,
   });
-  // 有 store 时统计每日调用数，/status 里能看到当天消耗了多少配额
-  return store ? withMetrics(cached, { store }) : cached;
 }
 
-function pickProvider(config, { log }) {
+function pickProvider(config, { log, store }) {
   const name = config.provider;
   const debug = config.debug;
   const cacheFile = path.join(config.dataDir, 'airports.json');
+  const counter = (source) => createRequestCounter(store, source, { log });
 
   const sky = () =>
-    createSkyScrapperProvider(config.rapidapi, { debug, log, cacheFile: cacheFile });
+    createSkyScrapperProvider(config.rapidapi, { debug, log, cacheFile, onRequest: counter('skyscanner') });
 
-  const tp = () => createTravelpayoutsProvider(config.travelpayouts, { debug, log });
-  const serp = () => createSerpApiProvider(config.serpapi, { debug, log });
+  const tp = () => createTravelpayoutsProvider(config.travelpayouts, { debug, log, onRequest: counter('travelpayouts') });
+  const serp = () => createSerpApiProvider(config.serpapi, { debug, log, onRequest: counter('serpapi') });
 
   if (name === 'auto') {
     // 有多个 key 时组成降级链：Sky Scrapper(10600/月) 优先，SerpAPI(250/月) 保底
@@ -78,7 +95,7 @@ function pickProvider(config, { log }) {
       throw new Error('FLIGHT_PROVIDER=amadeus 需要 AMADEUS_CLIENT_ID / AMADEUS_CLIENT_SECRET（仅企业合同有效）');
     }
     log('provider: amadeus（注意：Self-Service 已下线，需企业 API 账号）');
-    return createAmadeusProvider(config.amadeus, { debug });
+    return createAmadeusProvider(config.amadeus, { debug, onRequest: counter('amadeus') });
   }
 
   throw new Error(`未知 FLIGHT_PROVIDER: ${name}（可选 auto|mock|serpapi|skyscanner|travelpayouts|amadeus）`);

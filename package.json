@@ -12,6 +12,6 @@
     "bot": "node src/index.js --bot-only",
     "digest": "node src/cli.js digest",
     "search": "node src/cli.js search",
-    "test": "node --test test/*.test.js"
+    "test": "node --import ./test/fixed-clock.js --test test/*.test.js"
   }
 }

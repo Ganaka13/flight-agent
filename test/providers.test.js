@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createAmadeusProvider } from '../src/providers/amadeus.js';
+import { createChainProvider } from '../src/providers/chain.js';
 import { createSkyScrapperProvider } from '../src/providers/skyscanner.js';
 import { DEFAULT_PROFILE } from '../src/config.js';
 
@@ -333,15 +334,16 @@ test('skyscanner: 价格日历宽松解析 + 窗口过滤', async () => {
   }
 });
 
-test('skyscanner: 日历接口挂了就返回空，让上层退化为采样', async () => {
+test('skyscanner: 日历接口挂了会抛错，降级链兜成空数组让上层采样', async () => {
   const r = router({
     searchAirport: airportReply,
     getPriceCalendar: { __status: 403, body: { message: 'not subscribed' } },
   });
   try {
     const p = createSkyScrapperProvider({ key: 'K', host: 'h', base: 'https://x.test' });
-    const dates = await p.findCheapestDates(profile);
-    assert.deepEqual(dates, []);
+    await assert.rejects(() => p.findCheapestDates(profile), /not subscribed/, '要抛出来，降级链才知道该暂停它');
+    const chain = createChainProvider([p, { name: 'backup', async searchRoundTrips() { return []; } }]);
+    assert.deepEqual(await chain.findCheapestDates(profile), [], '链上仍返回空，上层退化为采样');
   } finally {
     r.restore();
   }

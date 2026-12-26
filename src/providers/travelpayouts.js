@@ -111,7 +111,7 @@ function makeLeg({ from, to, airline, flightNumber, departIso, durationMin, tran
   return it;
 }
 
-export function createTravelpayoutsProvider(cfg, { debug = false, log = () => {} } = {}) {
+export function createTravelpayoutsProvider(cfg, { debug = false, log = () => {}, onRequest = () => {} } = {}) {
   const base = (cfg.base || 'https://api.travelpayouts.com').replace(/\/$/, '');
   const cur = (p) => String(p.currency || 'EUR').toLowerCase();
 
@@ -121,6 +121,7 @@ export function createTravelpayoutsProvider(cfg, { debug = false, log = () => {}
       if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v));
     }
     const res = await fetch(url, { headers: { Accept: 'application/json', 'X-Access-Token': cfg.token } });
+    onRequest(res.status);
     const text = await res.text();
     if (debug) log(`[travelpayouts] ${res.status} ${url.pathname}${url.search.replace(/token=[^&]+/, 'token=***')} -> ${text.slice(0, 900)}`);
     if (!res.ok) throw new Error(`Travelpayouts ${res.status}: ${text.slice(0, 300)}`);
