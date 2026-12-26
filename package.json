@@ -1,0 +1,17 @@
+{
+  "name": "flight-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Berlin -> Beijing -> Yantai flight watcher with Telegram bot",
+  "engines": {
+    "node": ">=20.6"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "bot": "node src/index.js --bot-only",
+    "digest": "node src/cli.js digest",
+    "search": "node src/cli.js search",
+    "test": "node --test test/*.test.js"
+  }
+}
